@@ -1,0 +1,148 @@
+version: "3.9"
+
+networks:
+  strikeback:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  honeypot_logs:
+  cowrie_data:
+
+services:
+
+  # ── PostgreSQL ──────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: sb-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: strikeback
+      POSTGRES_PASSWORD: strikeback
+      POSTGRES_DB: strikeback
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql
+    networks:
+      - strikeback
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U strikeback -d strikeback"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  # ── HTTP Honeypot ───────────────────────────────────────────────────────────
+  honeypot:
+    build:
+      context: ./honeypot
+      dockerfile: Dockerfile
+    container_name: sb-honeypot
+    restart: unless-stopped
+    ports:
+      - "0.0.0.0:8080:8080"
+    volumes:
+      - honeypot_logs:/var/log/honeypot
+    networks:
+      - strikeback
+    environment:
+      HONEYPOT_LOG_DIR: /var/log/honeypot
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Cowrie SSH Honeypot ─────────────────────────────────────────────────────
+  cowrie:
+    image: cowrie/cowrie:latest
+    container_name: sb-cowrie
+    restart: unless-stopped
+    ports:
+      - "0.0.0.0:2222:2222"
+    volumes:
+      - cowrie_data:/cowrie/var
+      - honeypot_logs:/var/log/honeypot
+      - ./honeypot/cowrie.cfg:/cowrie/etc/cowrie.cfg:ro
+    networks:
+      - strikeback
+    environment:
+      COWRIE_TELNET_ENABLED: "false"
+
+  # ── Cowrie log bridge ───────────────────────────────────────────────────────
+  cowrie-bridge:
+    build:
+      context: ./honeypot
+      dockerfile: Dockerfile
+    container_name: sb-cowrie-bridge
+    restart: unless-stopped
+    command: python cowrie_bridge.py
+    volumes:
+      - cowrie_data:/cowrie/var:ro
+      - honeypot_logs:/var/log/honeypot
+    networks:
+      - strikeback
+    environment:
+      COWRIE_LOG: /cowrie/var/log/cowrie/cowrie.json
+      OUT_LOG: /var/log/honeypot/events.log
+    depends_on:
+      - cowrie
+
+  # ── Backend (API + Detection Engine) ───────────────────────────────────────
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: sb-backend
+    restart: unless-stopped
+    ports:
+      - "0.0.0.0:8000:8000"
+    volumes:
+      - honeypot_logs:/var/log/honeypot
+      # Mount host log directory read-only for real auth/nginx/apache log tailing
+      - /var/log:/var/log/host:ro
+    networks:
+      - strikeback
+    # Required for real iptables, tc, ip route, ss commands
+    privileged: true
+    pid: host          # allows nsenter to reach host network namespace
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    environment:
+      DATABASE_URL: postgresql://strikeback:strikeback@postgres:5432/strikeback
+      API_BASE:     http://backend:8000
+      HONEYPOT_LOG: /var/log/honeypot/events.log
+      AUTH_LOG:     /var/log/host/auth.log
+      NGINX_LOG:    /var/log/host/nginx/access.log
+      APACHE_LOG:   /var/log/host/apache2/access.log
+      DEFENDER_IP:  "192.168.56.102"   # auto-detected by install.sh
+      DEMO_MODE:           "false"
+      PROC_NET_ENABLED:    "false"
+      HONEYPOT_RAW_LOG:    /var/log/honeypot/raw_requests.log
+    depends_on:
+      postgres:
+        condition: service_healthy
+      honeypot:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8000/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+
+  # ── React Frontend ──────────────────────────────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      # No hardcoded IPs — App.jsx uses window.location.hostname
+      # so dashboard works from ANY machine on the network
+    container_name: sb-frontend
+    restart: unless-stopped
+    ports:
+      - "0.0.0.0:3000:3000"
+    networks:
+      - strikeback
+    depends_on:
+      backend:
+        condition: service_healthy
